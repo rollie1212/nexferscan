@@ -1,0 +1,216 @@
+from datetime import UTC, datetime, timedelta
+from uuid import UUID
+from zoneinfo import ZoneInfo
+
+import httpx
+import pytest
+import sqlalchemy as s
+from pydantic import ValidationError
+
+from app.budget import Budget, BudgetExceeded
+from app.config import Settings
+from app.database import articles, metadata, publishing_logs
+from app.dry_run import Fixtures, dry_run
+from app.extraction import content_hash, fresh, publication_date
+from app.intelligence import Analysis
+from app.jobs.runtime import client_for, publication_due, publish, run_collect
+from app.network import RemoteError, request
+from app.publishing import Notion, plain
+from app.search import DeepSeekSearch, FetchedPage, SearchHit, canonical_url
+
+
+@pytest.fixture
+def engine():
+    db = s.create_engine("sqlite://")
+    metadata.create_all(db)
+    yield db
+    db.dispose()
+
+
+@pytest.fixture
+def settings():
+    return Settings(_env_file=None, notion_parent_page_id=UUID(int=1))
+
+
+def test_fixture_workflow():
+    result = dry_run()
+    assert "Демонстрація складського робота" in result
+    assert "https://robotics.example.com/press/robot" in result
+    assert "Fixture Notion URL" in result
+
+
+def test_search_contract():
+    def handle(req):
+        assert req.url.path == "/v1/tools/search"
+        assert req.method == "POST"
+        return httpx.Response(
+            200,
+            json={
+                "results": [
+                    {
+                        "title": "New robot",
+                        "url": "https://example.com/news",
+                        "date": None,
+                        "score": 2.8,
+                    }
+                ]
+            },
+        )
+
+    reservations = []
+    with client_for("deepseek", "fixture", httpx.MockTransport(handle)) as client:
+        hits = DeepSeekSearch(client, reservations.append).search("robotics")
+    assert hits[0].score == 2.8
+    assert hits[0].date is None
+    assert reservations == ["search"]
+
+
+def test_url_and_hash_dedup(engine, settings):
+    fixture = Fixtures()
+    now = fixture.now - timedelta(hours=2)
+    with client_for("deepseek", "fixture", httpx.MockTransport(fixture)) as client:
+        assert run_collect(engine, settings, client, now) == 1
+        fixture.article_url += "?utm_medium=test#main"
+        assert run_collect(engine, settings, client, now) == 0
+        fixture.article_url = "https://other.example.com/copy"
+        assert run_collect(engine, settings, client, now) == 0
+    with engine.connect() as conn:
+        assert conn.scalar(s.select(s.func.count()).select_from(articles)) == 1
+    assert content_hash("Robot   Test") == content_hash("robot test")
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "http://127.1/",
+        "http://169.254.169.254/",
+        "http://[::1]/",
+        "file:///etc/hosts",
+        "https://i.example.com@localhost/",
+        "https://example.com:1337/",
+        "https://a.internal/",
+        "https://123.0.0.001/",
+        "https://example.com/\nnext",
+        "https://foo%2Ecom/",
+    ],
+)
+def test_reject_unsafe_urls(value):
+    with pytest.raises(ValueError):
+        canonical_url(value)
+
+
+def test_tracking_parameters():
+    assert (
+        canonical_url("https://Example.COM:443/?utm_source=x&id=3#page")
+        == "https://example.com/?id=3"
+    )
+
+
+def test_publication_date():
+    now = datetime(2026, 11, 30, tzinfo=UTC)
+    hit = SearchHit(title="Test", url="https://example.com/news", date=now)
+    page = FetchedPage(title="Test", content="Опубліковано: 2026-11-29\nNews")
+    date, evidence = publication_date(hit, page)
+    assert date == now - timedelta(days=1)
+    assert evidence == "publisher"
+    assert fresh(date, now, 7)
+    assert not fresh(now - timedelta(days=8), now, 7)
+    assert not fresh(now + timedelta(seconds=1), now, 7)
+    assert (
+        publication_date(
+            hit, FetchedPage(title="Test", content="Published: 2026-11-10")
+        )[1]
+        == "conflicting"
+    )
+
+
+def test_invalid_ai_json():
+    with pytest.raises(ValidationError):
+        Analysis.model_validate_json('{"relevant": "true", "supported": true}')
+
+
+def test_retries_charge_each_attempt(monkeypatch):
+    sleeps = []
+    monkeypatch.setattr("app.network.time.sleep", sleeps.append)
+    replies = iter(
+        [
+            httpx.Response(429, headers={"Retry-After": "2"}),
+            httpx.Response(200, json={}),
+        ]
+    )
+    attempts = []
+    with client_for(
+        "deepseek", "fixture", httpx.MockTransport(lambda req: next(replies))
+    ) as client:
+        assert (
+            request(
+                client,
+                "GET",
+                "/test",
+                provider="fixture",
+                before=lambda: attempts.append(1),
+            )
+            == {}
+        )
+    assert len(attempts) == 2
+    assert sleeps == [2]
+
+
+def test_redirect_is_never_followed():
+    def handle(req):
+        assert req.url.host == "api.deepseek.com"
+        return httpx.Response(302, headers={"Location": "http://localhost/test"})
+
+    with client_for("deepseek", "fixture", httpx.MockTransport(handle)) as client:
+        with pytest.raises(RemoteError) as error:
+            request(client, "GET", "/test", provider="fixture")
+    assert error.value.status == 302
+
+
+def test_request_budget(engine, settings):
+    settings.daily_search_limit = 1
+    budget = Budget(engine, settings, Fixtures().now.date())
+    budget.reserve("search")
+    with pytest.raises(BudgetExceeded):
+        budget.reserve("search")
+
+
+@pytest.mark.parametrize("month,hour", [(1, 7), (7, 6)])
+def test_prague_local_time(month, hour):
+    zone = ZoneInfo("Europe/Prague")
+    now = datetime(2026, month, 5 if month == 1 else 6, hour, 4, tzinfo=UTC)
+    assert publication_due(now, zone, weekly=True)
+    assert not publication_due(now + timedelta(hours=1), zone)
+    assert not publication_due(now + timedelta(days=1), zone, weekly=True)
+
+
+def test_lost_create_response_is_reconciled(engine, settings):
+    fixture = Fixtures()
+    fixture.lost_create_response = True
+    with client_for("notion", "fixture", httpx.MockTransport(fixture)) as client:
+        notion = Notion(client, engine)
+        with pytest.raises(RemoteError):
+            notion.get_or_create(settings.notion_parent_page_id, "Мітка")
+        page = notion.get_or_create(settings.notion_parent_page_id, "Мітка")
+        assert (
+            notion.get_or_create(settings.notion_parent_page_id, "Мітка")["id"]
+            == page["id"]
+        )
+    assert len(fixture.pages) == 1
+
+
+def test_notion_rerun_updates_original_page(engine, settings):
+    fixture = Fixtures()
+    with client_for("notion", "fixture", httpx.MockTransport(fixture)) as client:
+        first = publish(engine, settings, client, fixture.now.date())
+        assert publish(engine, settings, client, fixture.now.date()) == first
+    assert len(fixture.pages) == 6
+    with engine.connect() as conn:
+        assert conn.scalar(s.select(s.func.count()).select_from(publishing_logs)) == 2
+
+
+def test_markdown_input_is_escaped():
+    assert (
+        plain("# [click](https://bad.example/)\n<page>")
+        == r"\# \[click\](https://bad.example/) \<page\>"
+    )
