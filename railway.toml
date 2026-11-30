@@ -1,0 +1,5 @@
+# Compatibility reference for legacy Railway services.
+[build]
+builder = "DOCKERFILE"
+[deploy]
+restartPolicyType = "NEVER"
