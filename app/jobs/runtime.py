@@ -208,12 +208,18 @@ def main(job):
                     )
     except Exception as error:
         # Remote bodies, user content and driver parameters can contain sensitive data.
+        sqlstate = getattr(getattr(error, "orig", None), "sqlstate", None)
         log.error(
-            "%s failed type=%s status=%s",
+            "%s failed type=%s status=%s sqlstate=%s",
             job,
             type(error).__name__,
             getattr(error, "status", None),
+            sqlstate,
         )
+        if sqlstate == "42P01":
+            log.error(
+                "Database table missing. Apply Alembic migrations with: alembic upgrade head"
+            )
         return 1
     finally:
         engine.dispose()
