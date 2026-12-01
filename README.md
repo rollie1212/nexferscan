@@ -27,6 +27,8 @@ python -m app.jobs.weekly_report
 
 Daily publication uses the preceding Prague 08:00-to-08:00 discovery window. Weekly publication covers articles dated in the previous Monday-to-Sunday calendar week. Pass `--date YYYY-MM-DD` to rerun a reporting period. Both publishing jobs print the Notion page URL.
 
+With `LOG_LEVEL=INFO` (the default), collection writes its queries, result counts, article titles and source hosts, skip reasons, and saved totals to stdout. In Railway, open the collection service logs. The dry run shows the same stages using fixtures.
+
 The daily brief includes up to ten source-attributed items. A source attribution requires fetched content and matching quoted evidence. Search-index dates are stored with distinct provenance. The automatic classifier estimates source quality and relevance. It cannot independently verify every claim in the source.
 
 See [deployment and recovery](docs/deployment.md) and [architecture](ARCHITECTURE.md).

@@ -113,37 +113,46 @@ def collect(
 ):
     candidates = []
     after = (now - timedelta(days=freshness_days + 1)).date()
-    queries = [
-        f"{query} lang:{language} after:{after}" for language, query in QUERIES.items()
-    ]
-    queries = (
-        queries[query_offset % len(queries) :] + queries[: query_offset % len(queries)]
+    queries = list(QUERIES.items())
+    offset = query_offset % len(queries)
+    queries = queries[offset:] + queries[:offset]
+    log.info(
+        "Scan started languages=%d fetch_limit=%d after=%s",
+        len(queries),
+        fetch_limit,
+        after,
     )
     failed = 0
-    for query in queries:
+    for language, topic in queries:
+        query = f"{topic} lang:{language} after:{after}"
+        log.info("Searching language=%s query=%s", language, query)
         try:
+            hits = provider.search(query)
             candidates.append(
-                iter(
-                    sorted(
-                        provider.search(query), key=lambda hit: hit.score, reverse=True
-                    )
-                )
+                iter(sorted(hits, key=lambda hit: hit.score, reverse=True))
             )
+            log.info("Search complete language=%s results=%d", language, len(hits))
         except BudgetExceeded:
+            log.info("Search stopped reason=budget_limit")
             break
         except (RemoteError, ValidationError) as error:
             if isinstance(error, RemoteError) and error.status in {401, 403, 404}:
                 raise
             failed += 1
-            log.warning("Search failed type=%s", type(error).__name__)
+            log.warning(
+                "Search failed language=%s type=%s", language, type(error).__name__
+            )
     if failed and not candidates:
         raise RuntimeError("All discovery requests failed")
 
     saved = attempts = fetch_failures = 0
     seen = set()
-    while candidates and attempts < fetch_limit:
+    budget_limited = False
+    while candidates and attempts < fetch_limit and not budget_limited:
         remaining = []
         for batch in candidates:
+            if attempts >= fetch_limit:
+                break
             hit = next(batch, None)
             if hit is None:
                 continue
@@ -151,57 +160,84 @@ def collect(
             try:
                 url = canonical_url(hit.url)
             except ValueError:
+                log.info("Skipping result reason=unsafe_url")
                 continue
+            host = urlsplit(url).hostname
             if url in seen or known(engine, url):
+                log.info("Skipping result source=%s reason=duplicate_url", host)
                 continue
             seen.add(url)
+            log.info("Fetching article source=%s title=%r", host, hit.title[:160])
             try:
                 attempts += 1
                 page = provider.fetch(url)
             except BudgetExceeded:
-                return saved
+                attempts -= 1
+                log.info("Scan stopped reason=fetch_budget_limit")
+                budget_limited = True
+                break
             except (RemoteError, ValidationError) as error:
                 if isinstance(error, RemoteError) and error.status in {401, 403}:
                     raise
                 fetch_failures += 1
-                log.warning("Article fetch failed type=%s", type(error).__name__)
-            else:
-                published, date_evidence = publication_date(hit, page)
-                digest = content_hash(page.content)
-                if fresh(published, now, freshness_days) and not known(
-                    engine, url, digest
-                ):
-                    try:
-                        analysis = classify(hit.title, page.content)
-                    except BudgetExceeded:
-                        return saved
-                    except ValidationError:
-                        log.warning("Invalid classification payload")
-                    else:
-                        evidence = analysis.evidence.strip()
-                        if (
-                            analysis.relevant
-                            and analysis.supported
-                            and len(evidence) >= 20
-                            and evidence in page.content[:12000]
-                            and analysis.title_uk.strip()
-                            and analysis.summary_uk.strip()
-                        ):
-                            persist(
-                                engine,
-                                hit,
-                                page,
-                                url,
-                                published,
-                                now,
-                                date_evidence,
-                                digest,
-                                analysis,
-                            )
-                            saved += 1
-            if attempts >= fetch_limit:
+                log.warning(
+                    "Article fetch failed source=%s type=%s", host, type(error).__name__
+                )
+                continue
+
+            published, date_evidence = publication_date(hit, page)
+            if not fresh(published, now, freshness_days):
+                log.info(
+                    "Skipping article source=%s reason=missing_or_outside_date_window date=%s",
+                    host,
+                    published,
+                )
+                continue
+            digest = content_hash(page.content)
+            if known(engine, url, digest):
+                log.info("Skipping article source=%s reason=duplicate_content", host)
+                continue
+            log.info("Classifying article source=%s date=%s", host, published)
+            try:
+                analysis = classify(hit.title, page.content)
+            except BudgetExceeded:
+                log.info("Scan stopped reason=classification_budget_limit")
+                budget_limited = True
                 break
+            except ValidationError:
+                log.warning("Invalid classification payload source=%s", host)
+                continue
+
+            evidence = analysis.evidence.strip()
+            if not (
+                analysis.relevant
+                and analysis.supported
+                and len(evidence) >= 20
+                and evidence in page.content[:12000]
+                and analysis.title_uk.strip()
+                and analysis.summary_uk.strip()
+            ):
+                log.info(
+                    "Skipping article source=%s reason=classification_rejected", host
+                )
+                continue
+            persist(
+                engine, hit, page, url, published, now, date_evidence, digest, analysis
+            )
+            saved += 1
+            log.info(
+                "Saved article source=%s category=%s region=%s",
+                host,
+                analysis.category,
+                analysis.region,
+            )
         candidates = remaining
-    if attempts and attempts == fetch_failures:
+    if not budget_limited and attempts and attempts == fetch_failures:
         raise RuntimeError("All article fetches failed")
+    log.info(
+        "Scan complete fetched=%d fetch_failures=%d saved=%d",
+        attempts - fetch_failures,
+        fetch_failures,
+        saved,
+    )
     return saved

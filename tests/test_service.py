@@ -214,3 +214,22 @@ def test_markdown_input_is_escaped():
         plain("# [click](https://bad.example/)\n<page>")
         == r"\# \[click\](https://bad.example/) \<page\>"
     )
+
+
+def test_scan_progress_logs_hide_url_parameters(engine, settings, caplog):
+    import logging
+
+    fixture = Fixtures()
+    fixture.article_url += "?token=private-query-value"
+    with caplog.at_level(logging.INFO):
+        with client_for(
+            "deepseek", "private-api-key", httpx.MockTransport(fixture)
+        ) as client:
+            assert run_collect(engine, settings, client, fixture.now) == 1
+    assert "Searching language=" in caplog.text
+    assert "Search complete language=" in caplog.text
+    assert "Fetching article source=robotics.example.com" in caplog.text
+    assert "Classifying article" in caplog.text
+    assert "Scan complete fetched=1 fetch_failures=0 saved=1" in caplog.text
+    assert "private-query-value" not in caplog.text
+    assert "private-api-key" not in caplog.text

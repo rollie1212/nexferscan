@@ -1,5 +1,6 @@
 import argparse
 import logging
+import sys
 import time as clock
 from datetime import UTC, date, datetime, time, timedelta
 from zoneinfo import ZoneInfo
@@ -94,6 +95,12 @@ def publish(engine, settings, client, period, weekly=False):
         table = daily_briefs
         section = DAILY
     rows = load_articles(engine, start, end, 20 if weekly else 10, weekly=weekly)
+    log.info(
+        "Preparing Notion report period=%s weekly=%s articles=%d",
+        period,
+        weekly,
+        len(rows),
+    )
     markdown = digest(title, rows, zone, weekly=weekly)
     notion = Notion(client, engine)
     parent = settings.notion_parent_page_id
@@ -131,6 +138,7 @@ def publish(engine, settings, client, period, weekly=False):
                 page_url=page["url"],
             )
         )
+    log.info("Published Notion report period=%s weekly=%s", period, weekly)
     return page["url"]
 
 
@@ -148,11 +156,16 @@ def main(job):
     if args.dry_run:
         from app.dry_run import dry_run
 
+        logging.basicConfig(
+            level=logging.INFO, format="%(levelname)s %(message)s", stream=sys.stdout
+        )
         print(dry_run())
         return 0
     settings = Settings()
     logging.basicConfig(
-        level=settings.log_level.upper(), format="%(levelname)s %(message)s"
+        level=settings.log_level.upper(),
+        format="%(levelname)s %(message)s",
+        stream=sys.stdout,
     )
     now = datetime.now(UTC)
     zone: ZoneInfo = settings.zone
