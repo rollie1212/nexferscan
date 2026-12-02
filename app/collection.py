@@ -209,8 +209,17 @@ def collect(
                 log.info("Scan stopped reason=classification_budget_limit")
                 budget_limited = True
                 break
-            except ValidationError:
-                log.warning("Invalid classification payload source=%s", host)
+            except ValidationError as error:
+                error_types = ",".join(
+                    sorted(
+                        {detail["type"] for detail in error.errors(include_input=False)}
+                    )
+                )
+                log.warning(
+                    "Invalid classification payload source=%s errors=%s",
+                    host,
+                    error_types,
+                )
                 continue
 
             evidence = analysis.evidence.strip()
