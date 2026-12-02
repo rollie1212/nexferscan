@@ -233,3 +233,63 @@ def test_scan_progress_logs_hide_url_parameters(engine, settings, caplog):
     assert "Scan complete fetched=1 fetch_failures=0 saved=1" in caplog.text
     assert "private-query-value" not in caplog.text
     assert "private-api-key" not in caplog.text
+
+
+def test_collect_publisher_feeds(engine, settings, monkeypatch):
+    from app.feeds import FEEDS
+
+    monkeypatch.setitem(FEEDS, "Outlet", "https://robotics.example.com/feed/")
+    for name in set(FEEDS) - {"Outlet"}:
+        monkeypatch.delitem(FEEDS, name)
+    fixture = Fixtures()
+    now = fixture.now
+    fixture.article_url = "https://robotics.example.com/feed-story"
+    publication = now - timedelta(hours=5)
+
+    def serve_feed(req):
+        assert req.headers.get("authorization") is None
+        return httpx.Response(
+            200,
+            text=f"""
+            <feed xmlns="http://www.w3.org/2005/Atom">
+              <entry>
+                <title>New field robotics system</title>
+                <link rel="alternate" href="/feed-story"/>
+                <published>{publication.isoformat()}</published>
+              </entry>
+              <entry>
+                <title>Unrelated external link</title>
+                <link href="https://elsewhere.com/article"/>
+                <published>{publication.isoformat()}</published>
+              </entry>
+              <entry>
+                <title>Old story</title>
+                <link href="/old-story"/>
+                <published>2020-01-01T10:00:00Z</published>
+              </entry>
+            </feed>
+            """,
+        )
+
+    def serve_deepseek(req):
+        if req.url.path == "/v1/tools/search":
+            return httpx.Response(200, json={"results": []})
+        if req.url.path == "/v1/tools/fetch":
+            assert fixture.article_url.encode() in req.content
+            return httpx.Response(
+                200, json={"title": "Field robot", "content": fixture.evidence}
+            )
+        return fixture(req)
+
+    with (
+        client_for(
+            "deepseek", "fixture", httpx.MockTransport(serve_deepseek)
+        ) as client,
+        httpx.Client(transport=httpx.MockTransport(serve_feed)) as feed_client,
+    ):
+        assert run_collect(engine, settings, client, now, feed_client=feed_client) == 1
+        assert run_collect(engine, settings, client, now, feed_client=feed_client) == 0
+    with engine.connect() as conn:
+        row = conn.execute(s.select(articles)).one()
+        assert row.canonical_url == fixture.article_url
+        assert row.date_evidence == "publisher"

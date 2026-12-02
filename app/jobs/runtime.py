@@ -18,6 +18,7 @@ from app.database import (
     publishing_logs,
     weekly_reports,
 )
+from app.feeds import read_feeds
 from app.intelligence import analyze
 from app.publishing import (
     DAILY,
@@ -66,7 +67,7 @@ def client_for(provider, secret, transport=None):
     )
 
 
-def run_collect(engine, settings, client, now):
+def run_collect(engine, settings, client, now, *, feed_client=None):
     local = now.astimezone(settings.zone)
     budget = Budget(engine, settings, local.date())
     return collect(
@@ -76,6 +77,11 @@ def run_collect(engine, settings, client, now):
         now,
         settings.freshness_days,
         query_offset=local.toordinal() + now.hour // 3,
+        publisher_hits=(
+            read_feeds(feed_client, now, settings.freshness_days)
+            if feed_client is not None
+            else ()
+        ),
     )
 
 
@@ -192,10 +198,15 @@ def main(job):
                 "deepseek" if job == "collect" else "notion", secret.get_secret_value()
             ) as client:
                 if job == "collect":
-                    log.info(
-                        "Collected %s qualifying articles",
-                        run_collect(engine, settings, client, now),
-                    )
+                    with httpx.Client(
+                        timeout=8,
+                        trust_env=False,
+                        headers={"User-Agent": "NexFerrum-Intelligence/1.0"},
+                    ) as feed_client:
+                        count = run_collect(
+                            engine, settings, client, now, feed_client=feed_client
+                        )
+                    log.info("Collected %s qualifying articles", count)
                 else:
                     print(
                         publish(

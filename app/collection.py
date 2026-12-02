@@ -110,6 +110,7 @@ def collect(
     freshness_days,
     fetch_limit=7,
     query_offset=0,
+    publisher_hits=(),
 ):
     candidates = []
     after = (now - timedelta(days=freshness_days + 1)).date()
@@ -129,7 +130,7 @@ def collect(
         try:
             hits = provider.search(query)
             candidates.append(
-                iter(sorted(hits, key=lambda hit: hit.score, reverse=True))
+                (iter(sorted(hits, key=lambda hit: hit.score, reverse=True)), False)
             )
             log.info("Search complete language=%s results=%d", language, len(hits))
         except BudgetExceeded:
@@ -142,6 +143,8 @@ def collect(
             log.warning(
                 "Search failed language=%s type=%s", language, type(error).__name__
             )
+    if publisher_hits:
+        candidates.insert(0, (iter(publisher_hits), True))
     if failed and not candidates:
         raise RuntimeError("All discovery requests failed")
 
@@ -150,13 +153,13 @@ def collect(
     budget_limited = False
     while candidates and attempts < fetch_limit and not budget_limited:
         remaining = []
-        for batch in candidates:
+        for batch, from_publisher in candidates:
             if attempts >= fetch_limit:
                 break
             hit = next(batch, None)
             if hit is None:
                 continue
-            remaining.append(batch)
+            remaining.append((batch, from_publisher))
             try:
                 url = canonical_url(hit.url)
             except ValueError:
@@ -185,7 +188,9 @@ def collect(
                 )
                 continue
 
-            published, date_evidence = publication_date(hit, page)
+            published, date_evidence = publication_date(
+                hit, page, from_publisher=from_publisher
+            )
             if not fresh(published, now, freshness_days):
                 log.info(
                     "Skipping article source=%s reason=missing_or_outside_date_window date=%s",

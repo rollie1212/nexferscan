@@ -11,18 +11,19 @@ DATE = re.compile(
 )
 
 
-def publication_date(hit: SearchHit, page: FetchedPage):
+def publication_date(hit: SearchHit, page: FetchedPage, *, from_publisher=False):
     publisher_date = DATE.search(page.content[:4000])
     search_date = hit.date if hit.date and hit.date.utcoffset() is not None else None
+    fallback_evidence = "publisher" if from_publisher else "search_only"
     if publisher_date:
         try:
             date = datetime.fromisoformat(publisher_date[1]).replace(tzinfo=UTC)
         except ValueError:
-            return search_date, "search_only" if search_date else "missing"
+            return search_date, fallback_evidence if search_date else "missing"
         if search_date and abs(date.date() - search_date.date()).days > 1:
             return date, "conflicting"
         return date, "publisher"
-    return search_date, "search_only" if search_date else "missing"
+    return search_date, fallback_evidence if search_date else "missing"
 
 
 def fresh(published, now, days):
