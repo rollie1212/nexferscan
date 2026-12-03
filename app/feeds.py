@@ -7,6 +7,7 @@ from xml.etree import ElementTree
 import httpx
 
 from app.extraction import fresh
+from app.network import read_body
 from app.search import SearchHit, canonical_url
 
 log = logging.getLogger(__name__)
@@ -20,6 +21,8 @@ FEEDS = {
     "Shark Robotics": "https://www.shark-robotics.com/feed/",
     "FarmDroid": "https://farmdroid.com/feed/",
     "NVIDIA Robotics": "https://developer.nvidia.com/blog/category/robotics/feed/",
+    "AgileX Robotics": "https://global.agilex.ai/blogs/robotics.atom",
+    "Innok Robotics": "https://www.innok-robotics.de/en/news/rss.xml",
     "Hesai Technology": "https://www.hesaitech.com/feed/",
 }
 MAX_FEED_BYTES = 2_000_000
@@ -73,13 +76,7 @@ def read_feeds(client, now, freshness_days):
     hits = []
     for name, url in FEEDS.items():
         try:
-            payload = bytearray()
-            with client.stream("GET", url) as response:
-                response.raise_for_status()
-                for chunk in response.iter_bytes(chunk_size=65536):
-                    payload.extend(chunk)
-                    if len(payload) > MAX_FEED_BYTES:
-                        raise ValueError("Feed exceeds size limit")
+            payload = read_body(client, url, MAX_FEED_BYTES)
             items = list(feed_hits(payload, url, now, freshness_days))
         except (httpx.HTTPError, ElementTree.ParseError, ValueError) as error:
             log.warning(

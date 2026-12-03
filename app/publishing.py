@@ -1,3 +1,4 @@
+import logging
 import re
 from collections.abc import Mapping
 from datetime import UTC, datetime
@@ -8,6 +9,8 @@ import sqlalchemy as s
 
 from app.database import articles, companies, notion_creates, sources, summaries
 from app.network import RemoteError, request
+
+log = logging.getLogger(__name__)
 
 DAILY = "Щоденні дайджести"
 WEEKLY = "Щотижнева аналітика"
@@ -127,6 +130,10 @@ def reference_pages(engine, rows, zone):
     }
 
 
+class NotionPageResolutionError(RuntimeError):
+    pass
+
+
 class Notion:
     def __init__(self, client, engine):
         self.client = client
@@ -150,11 +157,14 @@ class Notion:
                 break
             params["start_cursor"] = result["next_cursor"]
         if len(matches) > 1:
-            raise RuntimeError("Multiple Notion pages have the same managed title")
+            raise NotionPageResolutionError(
+                "Multiple Notion pages have the same managed title"
+            )
         if matches:
             return self.request("GET", f"/v1/pages/{matches[0]}")
 
     def get_or_create(self, parent, title):
+        log.info("Resolving Notion page title=%s", title)
         parent = str(UUID(str(parent)))
         with self.engine.begin() as conn:
             if conn.dialect.name == "postgresql":
@@ -167,7 +177,7 @@ class Notion:
                 conn.execute(notion_creates.delete().where(pending))
                 return page
             if conn.scalar(s.select(notion_creates.c.id).where(pending)):
-                raise RuntimeError(
+                raise NotionPageResolutionError(
                     "Unresolved Notion page creation. See the recovery runbook."
                 )
             conn.execute(notion_creates.insert().values(parent=parent, title=title))

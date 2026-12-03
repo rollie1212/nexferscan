@@ -51,3 +51,14 @@ def request(
             raise error
         log.warning("Retrying %s request after status=%s", provider, error.status)
         time.sleep(max(delay, 2**attempt + random.random()))
+
+
+def read_body(client, url, max_bytes):
+    payload = bytearray()
+    with client.stream("GET", url) as response:
+        response.raise_for_status()
+        for chunk in response.iter_bytes(chunk_size=65536):
+            payload.extend(chunk)
+            if len(payload) > max_bytes:
+                raise ValueError("Response exceeds size limit")
+    return bytes(payload)

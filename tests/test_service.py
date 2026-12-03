@@ -180,7 +180,9 @@ def test_prague_local_time(month, hour):
     zone = ZoneInfo("Europe/Prague")
     now = datetime(2026, month, 5 if month == 1 else 6, hour, 4, tzinfo=UTC)
     assert publication_due(now, zone, weekly=True)
-    assert not publication_due(now + timedelta(hours=1), zone)
+    assert publication_due(now + timedelta(hours=1), zone)
+    assert not publication_due(now - timedelta(hours=1), zone)
+    assert not publication_due(now + timedelta(hours=1), zone, weekly=True)
     assert not publication_due(now + timedelta(days=1), zone, weekly=True)
 
 
@@ -293,3 +295,93 @@ def test_collect_publisher_feeds(engine, settings, monkeypatch):
         row = conn.execute(s.select(articles)).one()
         assert row.canonical_url == fixture.article_url
         assert row.date_evidence == "publisher"
+
+
+def test_daily_report_publishes_when_company_page_has_pending_create(engine, settings):
+    from app.database import daily_briefs, notion_creates
+
+    fixture = Fixtures()
+    with engine.begin() as conn:
+        conn.execute(
+            notion_creates.insert().values(
+                parent=str(settings.notion_parent_page_id), title="Каталог компаній"
+            )
+        )
+    with client_for("notion", "fixture", httpx.MockTransport(fixture)) as client:
+        url = publish(engine, settings, client, fixture.now.date())
+    with engine.connect() as conn:
+        assert conn.scalar(s.select(daily_briefs.c.notion_url)) == url
+    assert any("Щоденний огляд" in item for item in fixture.markdown.values())
+
+
+def test_collect_html_articles_from_publisher(engine, settings, monkeypatch):
+    from app import sites
+
+    site = sites.SITES["DEEP Robotics"]
+    monkeypatch.setattr(sites, "SITES", {"Outlet": site})
+    monkeypatch.setattr("app.jobs.runtime.read_feeds", lambda *args: [])
+    fixture = Fixtures()
+    seen = []
+
+    def publisher(req):
+        path = req.url.path
+        seen.append(path)
+        assert req.headers.get("authorization") is None
+        if path == "/robots.txt":
+            return httpx.Response(
+                200, text="User-agent: *\nDisallow: /en/news/detail/2.html"
+            )
+        if path == "/en/news.html":
+            return httpx.Response(
+                200,
+                text="""
+                <a href="/en/news/detail/1.html?utm_source=index">Robotics</a>
+                <a href="/en/news/detail/2.html">Blocked</a>
+                <a href="https://elsewhere.com/en/news/detail/3.html">Elsewhere</a>
+                """,
+            )
+        assert path == "/en/news/detail/1.html"
+        return httpx.Response(
+            200,
+            text=f"""
+            <h1 class="news-article__title">Mobile warehouse robot</h1>
+            <time class="news-article__date" datetime="2026-11-29">November</time>
+            <div class="news-article__body">
+              <p>{fixture.evidence} The trial focused on moving packaged goods.</p>
+            </div>
+            """,
+        )
+
+    def deepseek(req):
+        if req.url.path == "/v1/tools/search":
+            return httpx.Response(200, json={"results": []})
+        assert req.url.path == "/chat/completions"
+        return fixture(req)
+
+    with (
+        client_for("deepseek", "fixture", httpx.MockTransport(deepseek)) as client,
+        httpx.Client(transport=httpx.MockTransport(publisher)) as publisher_client,
+    ):
+        assert (
+            run_collect(
+                engine, settings, client, fixture.now, feed_client=publisher_client
+            )
+            == 1
+        )
+        assert (
+            run_collect(
+                engine, settings, client, fixture.now, feed_client=publisher_client
+            )
+            == 0
+        )
+    with engine.connect() as conn:
+        row = conn.execute(s.select(articles)).one()
+        assert row.date_evidence == "publisher"
+        assert fixture.evidence in row.content
+    assert seen == [
+        "/robots.txt",
+        "/en/news.html",
+        "/en/news/detail/1.html",
+        "/robots.txt",
+        "/en/news.html",
+    ]

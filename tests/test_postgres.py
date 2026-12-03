@@ -60,3 +60,69 @@ def test_postgres_collect_and_publish():
         assert any(fixture.article_url in body for body in fixture.markdown.values())
     finally:
         engine.dispose()
+
+
+def test_scheduled_daily_can_recover_late_without_duplicate(monkeypatch):
+    from datetime import UTC, datetime
+    from uuid import uuid4
+
+    import httpx
+
+    from app.config import Settings
+    from app.database import daily_briefs, publishing_logs
+    from app.dry_run import Fixtures
+    from app.jobs import runtime
+    from app.jobs.runtime import client_for
+
+    class Evening(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2026, 12, 3, 17, tzinfo=UTC).astimezone(tz)
+
+    fixture = Fixtures()
+    url = os.environ.get("TEST_DATABASE_URL")
+    if not url:
+        pytest.skip("Set TEST_DATABASE_URL to test the migrated PostgreSQL database")
+    db = engine_for(url)
+    period = Evening.now(UTC).date()
+    settings = Settings(
+        _env_file=None,
+        database_url=url,
+        notion_token="fixture",
+        notion_parent_page_id=uuid4(),
+    )
+    monkeypatch.setattr(runtime, "datetime", Evening)
+    monkeypatch.setattr(runtime, "Settings", lambda: settings)
+    monkeypatch.setattr(
+        runtime,
+        "client_for",
+        lambda provider, secret: client_for(
+            provider, secret, httpx.MockTransport(fixture)
+        ),
+    )
+    monkeypatch.setattr("sys.argv", ["daily_brief", "--scheduled"])
+    try:
+        assert runtime.main("daily_brief") == 0
+        assert runtime.main("daily_brief") == 0
+        with db.connect() as conn:
+            assert (
+                conn.scalar(
+                    s.select(s.func.count())
+                    .select_from(publishing_logs)
+                    .where(
+                        publishing_logs.c.period == period,
+                        publishing_logs.c.job == daily_briefs.name,
+                    )
+                )
+                == 1
+            )
+        assert any(
+            p["title"] == "Щоденний огляд — 2026-12-03" for p in fixture.pages.values()
+        )
+    finally:
+        with db.begin() as conn:
+            conn.execute(
+                publishing_logs.delete().where(publishing_logs.c.period == period)
+            )
+            conn.execute(daily_briefs.delete().where(daily_briefs.c.period == period))
+        db.dispose()

@@ -111,8 +111,10 @@ def collect(
     fetch_limit=7,
     query_offset=0,
     publisher_hits=(),
+    publisher_pages=None,
 ):
     candidates = []
+    publisher_pages = publisher_pages or {}
     after = (now - timedelta(days=freshness_days + 1)).date()
     queries = list(QUERIES.items())
     offset = query_offset % len(queries)
@@ -173,7 +175,9 @@ def collect(
             log.info("Fetching article source=%s title=%r", host, hit.title[:160])
             try:
                 attempts += 1
-                page = provider.fetch(url)
+                page = publisher_pages.get(url) if from_publisher else None
+                if page is None:
+                    page = provider.fetch(url)
             except BudgetExceeded:
                 attempts -= 1
                 log.info("Scan stopped reason=fetch_budget_limit")

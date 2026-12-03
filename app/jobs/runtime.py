@@ -9,7 +9,7 @@ import httpx
 import sqlalchemy as s
 
 from app.budget import Budget
-from app.collection import collect
+from app.collection import collect, known
 from app.config import Settings
 from app.database import (
     daily_briefs,
@@ -20,23 +20,28 @@ from app.database import (
 )
 from app.feeds import read_feeds
 from app.intelligence import analyze
+from app.network import RemoteError
 from app.publishing import (
     DAILY,
     SECTIONS,
     WEEKLY,
     Notion,
+    NotionPageResolutionError,
     digest,
     load_articles,
     reference_pages,
 )
 from app.search import DeepSeekSearch
+from app.sites import USER_AGENT, read_sites
 
 log = logging.getLogger(__name__)
 
 
 def publication_due(now, zone, weekly=False):
     local = now.astimezone(zone)
-    return local.hour == 8 and (not weekly or local.weekday() == 0)
+    if weekly:
+        return local.hour == 8 and local.weekday() == 0
+    return local.hour >= 8
 
 
 def client_for(provider, secret, transport=None):
@@ -70,6 +75,19 @@ def client_for(provider, secret, transport=None):
 def run_collect(engine, settings, client, now, *, feed_client=None):
     local = now.astimezone(settings.zone)
     budget = Budget(engine, settings, local.date())
+    publisher_hits = []
+    publisher_pages = {}
+    if feed_client is not None:
+        for hit, page in read_sites(
+            feed_client,
+            now,
+            settings.freshness_days,
+            skip_url=lambda url: known(engine, url),
+        ):
+            publisher_hits.append(hit)
+            publisher_pages[hit.url] = page
+        publisher_hits.extend(read_feeds(feed_client, now, settings.freshness_days))
+    publisher_hits.sort(key=lambda hit: hit.date, reverse=True)
     return collect(
         engine,
         DeepSeekSearch(client, budget.reserve),
@@ -77,11 +95,8 @@ def run_collect(engine, settings, client, now, *, feed_client=None):
         now,
         settings.freshness_days,
         query_offset=local.toordinal() + now.hour // 3,
-        publisher_hits=(
-            read_feeds(feed_client, now, settings.freshness_days)
-            if feed_client is not None
-            else ()
-        ),
+        publisher_hits=publisher_hits,
+        publisher_pages=publisher_pages,
     )
 
 
@@ -110,10 +125,7 @@ def publish(engine, settings, client, period, weekly=False):
     markdown = digest(title, rows, zone, weekly=weekly)
     notion = Notion(client, engine)
     parent = settings.notion_parent_page_id
-    pages = {name: notion.get_or_create(parent, name) for name in SECTIONS}
-    if not weekly:
-        for name, body in reference_pages(engine, rows, zone).items():
-            notion.replace(pages[name]["id"], body)
+    page_root = notion.get_or_create(parent, section)
     with engine.connect() as conn:
         page_id = conn.scalar(
             s.select(table.c.notion_id).where(table.c.period == period)
@@ -123,7 +135,7 @@ def publish(engine, settings, client, period, weekly=False):
         if page.get("in_trash") or page.get("archived"):
             raise RuntimeError("The managed Notion report is archived")
     else:
-        page = notion.get_or_create(pages[section]["id"], title)
+        page = notion.get_or_create(page_root["id"], title)
     notion.replace(page["id"], markdown)
     with engine.begin() as conn:
         columns = {
@@ -145,6 +157,21 @@ def publish(engine, settings, client, period, weekly=False):
             )
         )
     log.info("Published Notion report period=%s weekly=%s", period, weekly)
+    references = {} if weekly else reference_pages(engine, rows, zone)
+    for name in SECTIONS:
+        if name == section:
+            continue
+        try:
+            reference = notion.get_or_create(parent, name)
+            if name in references:
+                notion.replace(reference["id"], references[name])
+        except (RemoteError, NotionPageResolutionError) as error:
+            log.warning(
+                "Notion reference refresh failed section=%s type=%s status=%s",
+                name,
+                type(error).__name__,
+                getattr(error, "status", None),
+            )
     return page["url"]
 
 
@@ -176,7 +203,9 @@ def main(job):
     now = datetime.now(UTC)
     zone: ZoneInfo = settings.zone
     weekly = job == "weekly_report"
+    reporting_date = getattr(args, "date", None) or now.astimezone(zone).date()
     if args.scheduled and job != "collect" and not publication_due(now, zone, weekly):
+        log.info("Publication skipped job=%s reason=outside_reporting_window", job)
         return 0
     if not settings.database_url:
         parser.error("DATABASE_URL is required")
@@ -194,6 +223,16 @@ def main(job):
             if not acquired:
                 log.info("Another %s job is running", job)
                 return 0
+            if job == "daily_brief" and args.scheduled:
+                with engine.connect() as conn:
+                    already_published = conn.scalar(
+                        s.select(daily_briefs.c.id).where(
+                            daily_briefs.c.period == reporting_date
+                        )
+                    )
+                if already_published:
+                    log.info("Daily report already published period=%s", reporting_date)
+                    return 0
             with client_for(
                 "deepseek" if job == "collect" else "notion", secret.get_secret_value()
             ) as client:
@@ -201,7 +240,7 @@ def main(job):
                     with httpx.Client(
                         timeout=8,
                         trust_env=False,
-                        headers={"User-Agent": "NexFerrum-Intelligence/1.0"},
+                        headers={"User-Agent": USER_AGENT},
                     ) as feed_client:
                         count = run_collect(
                             engine, settings, client, now, feed_client=feed_client
@@ -213,7 +252,7 @@ def main(job):
                             engine,
                             settings,
                             client,
-                            args.date or now.astimezone(zone).date(),
+                            reporting_date,
                             weekly,
                         )
                     )
